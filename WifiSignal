@@ -1,0 +1,205 @@
+
+# ...existing imports...
+import subprocess
+import tkinter as tk
+from tkinter import ttk, simpledialog, messagebox
+import time
+
+# --- Wi-Fi Functions ---
+def scan_networks():
+    try:
+        output = subprocess.check_output(
+            ["netsh", "wlan", "show", "networks", "mode=bssid"],
+            shell=True, text=True, encoding="utf-8"
+        )
+        networks = []
+        current_ssid = None
+        security = None
+        for line in output.split("\n"):
+            line = line.strip()
+            if line.startswith("SSID") and ":" in line:
+                current_ssid = line.split(":")[1].strip()
+                security = None
+            elif line.startswith("Authentication"):
+                security = line.split(":")[1].strip()
+            elif line.startswith("Signal") and current_ssid:
+                strength = int(line.split(":")[1].strip().replace("%", ""))
+                networks.append({"ssid": current_ssid, "strength": strength, "security": security})
+        return networks
+    except Exception:
+        return []
+
+def connect_wifi(ssid, password=None):
+    # Create a temporary profile xml for secured networks
+    if password:
+        profile = f'''<?xml version="1.0"?>
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+    <name>{ssid}</name>
+    <SSIDConfig>
+        <SSID>
+            <name>{ssid}</name>
+        </SSID>
+    </SSIDConfig>
+    <connectionType>ESS</connectionType>
+    <connectionMode>auto</connectionMode>
+    <MSM>
+        <security>
+            <authEncryption>
+                <authentication>WPA2PSK</authentication>
+                <encryption>AES</encryption>
+                <useOneX>false</useOneX>
+            </authEncryption>
+            <sharedKey>
+                <keyType>passPhrase</keyType>
+                <protected>false</protected>
+                <keyMaterial>{password}</keyMaterial>
+            </sharedKey>
+        </security>
+    </MSM>
+</WLANProfile>'''
+        with open("wifi_profile.xml", "w") as f:
+            f.write(profile)
+        subprocess.call(["netsh", "wlan", "add", "profile", "filename=wifi_profile.xml"], shell=True)
+        result = subprocess.call(["netsh", "wlan", "connect", f"name={ssid}"], shell=True)
+        return result == 0
+    else:
+        result = subprocess.call(["netsh", "wlan", "connect", f"name={ssid}"], shell=True)
+        return result == 0
+
+
+# --- Signal Strength Graph ---
+import matplotlib
+matplotlib.use('TkAgg')
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+
+signal_history = []
+time_history = []
+start_time = time.time()
+
+def get_signal_strength():
+    try:
+        output = subprocess.check_output(
+            ["netsh", "wlan", "show", "interfaces"],
+            shell=True, text=True, encoding="utf-8"
+        )
+        for line in output.split("\n"):
+            if "Signal" in line:
+                return int(line.split(":")[1].strip().replace("%", ""))
+    except Exception:
+        return 0
+
+def update_graph(canvas, ax):
+    strength = get_signal_strength()
+    elapsed = round(time.time() - start_time, 1)
+    signal_history.append(strength)
+    time_history.append(elapsed)
+    ax.clear()
+    ax.plot(time_history, signal_history, marker="o", linestyle="-")
+    ax.set_title("Signal Strength Over Time")
+    ax.set_xlabel("Time (s)")
+    ax.set_ylabel("Signal (%)")
+    ax.set_ylim(0, 100)
+    canvas.draw()
+
+
+
+def show_home():
+    for widget in root.winfo_children():
+        widget.destroy()
+    root.configure(bg="#b3e0ff")  # Light blue
+    title = tk.Label(root, text="Available Wi-Fi Networks (Ranked)", font=("Segoe UI", 16), bg="#b3e0ff")
+    title.pack(pady=10)
+
+    networks = scan_networks()
+    # Rank networks by signal strength (descending)
+    ranked_networks = sorted(networks, key=lambda x: x['strength'], reverse=True)
+
+    listbox = tk.Listbox(root, font=("Segoe UI", 12), width=45, height=10)
+    if not ranked_networks:
+        listbox.insert(tk.END, "No networks found.")
+    else:
+        for i, net in enumerate(ranked_networks, 1):
+            sec = "Secured" if net["security"] != "Open" else "Open"
+            listbox.insert(tk.END, f"{i}. {net['ssid']} - {net['strength']}% ({sec})")
+    listbox.pack(pady=10)
+
+    def on_select(event):
+        sel = listbox.curselection()
+        if not sel or not ranked_networks:
+            return
+        idx = sel[0]
+        if idx >= len(ranked_networks):
+            return
+        net = ranked_networks[idx]
+        if net["security"] == "Open":
+            success = connect_wifi(net["ssid"])
+            if success:
+                show_success(net["ssid"])
+            else:
+                messagebox.showerror("Error", "Failed to connect.")
+        else:
+            show_password_prompt(net["ssid"])
+
+    listbox.bind("<<ListboxSelect>>", on_select)
+
+    # Show current connection strength
+    current_strength = get_signal_strength()
+    status_text = f"Current Connection Strength: {current_strength}%"
+    status_label = tk.Label(root, text=status_text, font=("Segoe UI", 12), bg="#b3e0ff", fg="darkblue")
+    status_label.pack(pady=5)
+
+    # Graph area
+    fig, ax = plt.subplots(figsize=(4,2.5))
+    canvas = FigureCanvasTkAgg(fig, master=root)
+    canvas.get_tk_widget().pack(pady=5)
+    update_graph(canvas, ax)
+
+    # Auto refresh every 2 seconds
+    def refresh():
+        # Only refresh if still on home screen
+        if root.winfo_children() and root.winfo_children()[0] == title:
+            show_home()
+    root.after(2000, refresh)
+
+def show_password_prompt(ssid):
+    for widget in root.winfo_children():
+        widget.destroy()
+    root.configure(bg="#003366")  # Dark blue
+    tk.Label(root, text=f"Enter password for {ssid}", font=("Segoe UI", 14), bg="#003366", fg="white").pack(pady=20)
+    pwd_var = tk.StringVar()
+    pwd_entry = tk.Entry(root, textvariable=pwd_var, show="*", font=("Segoe UI", 12))
+    pwd_entry.pack(pady=10)
+    pwd_entry.focus()
+
+    def try_connect():
+        password = pwd_var.get()
+        if not password:
+            messagebox.showwarning("Input required", "Please enter a password.")
+            return
+        success = connect_wifi(ssid, password)
+        if success:
+            show_success(ssid)
+        else:
+            messagebox.showerror("Error", "Failed to connect. Please check password.")
+
+    btn = tk.Button(root, text="Connect", command=try_connect, font=("Segoe UI", 12), bg="#0055aa", fg="white")
+    btn.pack(pady=10)
+
+    back_btn = tk.Button(root, text="Back", command=show_home, font=("Segoe UI", 10), bg="#b3e0ff")
+    back_btn.pack(pady=5)
+
+def show_success(ssid):
+    for widget in root.winfo_children():
+        widget.destroy()
+    root.configure(bg="#b3e0ff")
+    tk.Label(root, text=f"Successfully connected to {ssid}!", font=("Segoe UI", 15), bg="#b3e0ff", fg="green").pack(pady=40)
+    tk.Button(root, text="Back to Wi-Fi List", command=show_home, font=("Segoe UI", 12), bg="#b3e0ff").pack(pady=20)
+
+# --- Main ---
+root = tk.Tk()
+root.title("Wi-Fi Manager")
+root.geometry("500x400")
+root.resizable(False, False)
+show_home()
+root.mainloop()
